@@ -6,6 +6,7 @@ import json
 import threading
 import weakref
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
@@ -25,7 +26,7 @@ from tokenizers.models import WordLevel
 from torch import nn
 
 from sglang_omni import platforms
-from sglang_omni.models.voxcpm_common import engine_builder, engine_io
+from sglang_omni.models.voxcpm_common import engine_builder, engine_io, reference_encode
 from sglang_omni.models.voxcpm_common.audio_vae import (
     AudioVAEV2,
     CausalConv1d,
@@ -51,6 +52,7 @@ from sglang_omni.proto import OmniRequest, StagePayload
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 from sglang_omni.serve.openai_errors import generation_error_status_code
 from sglang_omni.utils.audio import AudioDecodeError
+from tests.unit_test.fixtures.accelerator import require_cuda
 
 
 @pytest.fixture
@@ -1669,3 +1671,264 @@ def test_reference_latent_cache_reuses_entries_and_isolates_padding_modes(
     assert not torch.equal(
         first_right, first_left
     ), "distinct padding modes must not share cached reference latents"
+
+
+def reference_request(
+    wav_path: Path, *, reference_mode: str | None, reference_text: str | None
+) -> StagePayload:
+    tts_params = {"ref_audio": str(wav_path)}
+    if reference_text is not None:
+        tts_params["ref_text"] = reference_text
+    if reference_mode is not None:
+        tts_params["reference_mode"] = reference_mode
+    return StagePayload(
+        request_id="reference",
+        request=OmniRequest(
+            inputs={"text": "hello"}, metadata={"tts_params": tts_params}
+        ),
+        data={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("reference_mode", "reference_text", "padding_modes"),
+    [
+        ("ref_continuation", "prompt", ("right", "left")),
+        (None, "prompt", ("left",)),
+        (None, None, ("right",)),
+    ],
+    ids=["ref_continuation", "continuation", "isolated"],
+)
+def test_preprocessing_decodes_once_and_encodes_each_padding_mode_once_per_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reference_mode: str | None,
+    reference_text: str | None,
+    padding_modes: tuple[str, ...],
+) -> None:
+    wav_path = tmp_path / "reference.wav"
+    waveform = np.linspace(0.1, 0.25, 400, dtype=np.float32)
+    soundfile.write(wav_path, waveform, 16000, subtype="FLOAT")
+    padding = np.zeros(240, dtype=np.float32)
+    padded = {
+        "left": np.concatenate((padding, waveform)),
+        "right": np.concatenate((waveform, padding)),
+    }
+    launched: list[np.ndarray] = []
+
+    def launch(padded_samples, context):
+        launched.append(padded_samples)
+        flat = torch.from_numpy(padded_samples).reshape(-1, 160)[:, :4].clone()
+        return flat, SimpleNamespace(synchronize=lambda: None)
+
+    decode = Mock(wraps=engine_io.decode_reference_samples)
+    monkeypatch.setattr(
+        reference_encode, "queue_reference_encode_without_waiting", launch
+    )
+    monkeypatch.setattr(reference_encode, "decode_reference_samples", decode)
+    monkeypatch.setattr(
+        reference_encode,
+        "PREPROCESSING_CONTEXT",
+        reference_encode.VoxCPMPreprocessingContext(
+            vae=SimpleNamespace(sample_rate=16000, encoder_chunk_size=160),
+            device=torch.device("cpu"),
+            patch_size=2,
+            feat_dim=4,
+            reference_cache=engine_io.ReferenceLatentCache(),
+            encode_stream=Mock(),
+            single_encode_launch_thread=ThreadPoolExecutor(max_workers=1),
+        ),
+    )
+
+    def preprocess() -> VoxCPMState:
+        payload = reference_request(
+            wav_path, reference_mode=reference_mode, reference_text=reference_text
+        )
+        return VoxCPMState.from_dict(
+            reference_encode.preprocess_voxcpm_payload(payload, variant="voxcpm2").data
+        )
+
+    def expected(padding_mode: str) -> torch.Tensor:
+        return (
+            torch.from_numpy(padded[padding_mode])
+            .reshape(-1, 160)[:, :4]
+            .reshape(-1, 2, 4)
+        )
+
+    for state in (preprocess(), preprocess()):
+        torch.testing.assert_close(
+            state.reference_latents, expected(padding_modes[-1]), rtol=0, atol=0
+        )
+        if reference_mode == "ref_continuation":
+            torch.testing.assert_close(
+                state.isolated_latents, expected("right"), rtol=0, atol=0
+            )
+        else:
+            assert state.isolated_latents is None
+    assert decode.call_count == 1, "one request decodes its reference once"
+    assert len(launched) == len(padding_modes), "a cached reference is not re-encoded"
+    for padded_samples, padding_mode in zip(launched, padding_modes):
+        np.testing.assert_array_equal(padded_samples, padded[padding_mode])
+
+
+def test_preprocessing_without_context_leaves_reference_audio_for_the_request_builder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reference_encode, "PREPROCESSING_CONTEXT", None)
+    payload = reference_request(
+        tmp_path / "unread.wav", reference_mode=None, reference_text=None
+    )
+    state = VoxCPMState.from_dict(
+        reference_encode.preprocess_voxcpm_payload(payload, variant="voxcpm").data
+    )
+    assert state.reference_audio == {"audio_path": str(tmp_path / "unread.wav")}
+    assert state.reference_latents is None
+
+
+def test_preprocessing_with_context_passes_request_without_reference_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        reference_encode,
+        "PREPROCESSING_CONTEXT",
+        reference_encode.VoxCPMPreprocessingContext(
+            vae=Mock(),
+            device=torch.device("cpu"),
+            patch_size=2,
+            feat_dim=4,
+            reference_cache=engine_io.ReferenceLatentCache(),
+            encode_stream=Mock(),
+            single_encode_launch_thread=Mock(
+                submit=Mock(side_effect=AssertionError("encoded"))
+            ),
+        ),
+    )
+    payload = StagePayload(
+        request_id="no-reference",
+        request=OmniRequest(inputs={"text": "hello"}),
+        data={},
+    )
+    state = VoxCPMState.from_dict(
+        reference_encode.preprocess_voxcpm_payload(payload, variant="voxcpm2").data
+    )
+    assert state.reference_mode == "none"
+    assert state.reference_latents is None
+
+
+@pytest.mark.parametrize(
+    ("variant", "device_type", "registers"),
+    [("voxcpm2", "cuda", True), ("voxcpm", "cuda", False), ("voxcpm2", "cpu", False)],
+)
+def test_engine_builder_registers_preprocessing_context_only_for_voxcpm2_on_cuda(
+    monkeypatch: pytest.MonkeyPatch, variant: str, device_type: str, registers: bool
+) -> None:
+    register = Mock()
+    monkeypatch.setattr(engine_builder, "set_voxcpm_preprocessing_context", register)
+    builder = engine_builder.VoxCPMEngineBuilder(variant=variant)
+    builder.tokenizer = Mock()
+    builder.vae = Mock()
+    builder.runner = Mock()
+    device = torch.device(device_type)
+    model = SimpleNamespace(
+        parameters=lambda: iter([SimpleNamespace(device=device)]),
+        model=SimpleNamespace(patch_size=4, feat_dim=64),
+    )
+    builder.make_adapters(model)
+    if registers:
+        register.assert_called_once_with(
+            vae=builder.vae, device=device, patch_size=4, feat_dim=64
+        )
+    else:
+        register.assert_not_called()
+
+
+def test_request_builder_uses_preprocessed_latents_and_keeps_them_out_of_terminal_payload(
+    tokenizer: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = nn.Module()
+    model.model = SimpleNamespace(patch_size=2, feat_dim=2)
+    model.embedding = nn.Embedding(128, 2)
+    patches = torch.arange(12, dtype=torch.float32).reshape(3, 2, 2) / 13
+    monkeypatch.setattr(
+        engine_io, "encode_reference", Mock(side_effect=AssertionError("re-encoded"))
+    )
+    request_builder, _ = engine_io.make_voxcpm_scheduler_adapters(
+        model=model,
+        tokenizer=tokenizer,
+        vae=None,
+        variant="voxcpm2",
+        reset_request=Mock(),
+    )
+    state = VoxCPMState(
+        variant="voxcpm2",
+        target_text="test",
+        reference_text="prompt ",
+        reference_audio={"audio_path": "reference.wav"},
+        reference_mode="continuation",
+        generation_kwargs={"streaming_prefix_len": 3, "max_new_tokens": 4},
+        reference_latents=patches,
+    )
+    request = request_builder(
+        StagePayload(
+            request_id="preprocessed",
+            request=OmniRequest(inputs={}),
+            data=state.to_dict(),
+        )
+    )
+    torch.testing.assert_close(request.feat[-3:], patches, rtol=0, atol=0)
+    assert request.feat_mask[-3:].all()
+    assert "reference_latents_bytes" not in request.state.to_dict()
+
+
+@pytest.mark.accelerator
+def test_preprocessing_stream_encode_equals_request_builder_encode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    require_cuda()
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    class ConvAudioVAE(nn.Module):
+        sample_rate = 16000
+        encoder_chunk_size = 160
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = nn.Conv1d(1, 4, kernel_size=160, stride=160)
+
+        def encode(self, audio: torch.Tensor, sample_rate: int) -> torch.Tensor:
+            return self.encoder(audio.unsqueeze(1))
+
+    torch.manual_seed(0)
+    vae = ConvAudioVAE().to(device).eval()
+    wav_path = tmp_path / "reference.wav"
+    soundfile.write(
+        wav_path,
+        np.random.default_rng(7).normal(0, 0.1, 16400).astype(np.float32),
+        16000,
+        subtype="FLOAT",
+    )
+    monkeypatch.setattr(reference_encode, "PREPROCESSING_CONTEXT", None)
+    reference_encode.set_voxcpm_preprocessing_context(
+        vae=vae, device=device, patch_size=2, feat_dim=4
+    )
+    payload = reference_request(
+        wav_path, reference_mode="ref_continuation", reference_text="prompt"
+    )
+    state = VoxCPMState.from_dict(
+        reference_encode.preprocess_voxcpm_payload(payload, variant="voxcpm2").data
+    )
+
+    def inline(padding_mode: Literal["left", "right"]) -> torch.Tensor:
+        patches, _ = engine_io.encode_reference(
+            str(wav_path),
+            vae=vae,
+            device=device,
+            patch_size=2,
+            feat_dim=4,
+            padding_mode=padding_mode,
+            variant="voxcpm2",
+        )
+        return patches.cpu()
+
+    torch.testing.assert_close(state.reference_latents, inline("left"), rtol=0, atol=0)
+    torch.testing.assert_close(state.isolated_latents, inline("right"), rtol=0, atol=0)

@@ -7,25 +7,27 @@ from collections.abc import Mapping
 
 from sglang_omni.models.voxcpm_common.engine_builder import VoxCPMEngineBuilder
 from sglang_omni.models.voxcpm_common.engine_io import VoxCPMSGLangRequestData
-from sglang_omni.models.voxcpm_common.request_builders import build_voxcpm_state
+from sglang_omni.models.voxcpm_common.reference_encode import (
+    bind_preprocessing_thread_device,
+    preprocess_voxcpm_payload,
+)
+from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
-from sglang_omni.scheduling.pipeline_state import store_state
-from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
+from sglang_omni.scheduling.threaded_simple_scheduler import ThreadedSimpleScheduler
 
 
 def create_voxcpm_preprocessing_executor(
     model_path: str, *, variant: str
-) -> SimpleScheduler:
+) -> ThreadedSimpleScheduler[StagePayload, StagePayload]:
     del model_path
     if variant not in {"voxcpm", "voxcpm2"}:
         raise ValueError(f"unsupported VoxCPM variant: {variant}")
     else:
         pass
-    return SimpleScheduler(
-        lambda payload: store_state(
-            payload, build_voxcpm_state(payload, variant=variant)
-        ),
+    return ThreadedSimpleScheduler(
+        lambda payload: preprocess_voxcpm_payload(payload, variant=variant),
         max_concurrency=8,
+        thread_initializer=bind_preprocessing_thread_device,
     )
 
 

@@ -44,6 +44,7 @@ from sglang_omni.utils.json import JsonValue
 
 MAX_AUDIO_TEXT_RATIO = 6
 MAX_AUDIO_TEXT_SLACK = 10
+REFERENCE_DECODE_ERROR = "Could not decode VoxCPM reference audio input"
 REFERENCE_LATENT_CACHE_CAPACITY = 64
 XPU_DECODE_BUCKET_FRAMES = 64  # 2.56 s of audio
 
@@ -190,23 +191,12 @@ def audio_source(reference: object) -> str | bytes:
         raise ValueError("VoxCPM reference must be an audio path or encoded bytes")
 
 
-def encode_reference(
-    reference: object,
-    *,
-    vae: AudioVAE | AudioVAEV2,
-    device: torch.device,
-    patch_size: int,
-    feat_dim: int,
-    reference_cache: ReferenceLatentCache | None = None,
-    padding_mode: Literal["left", "right"] = "left",
-    variant: Literal["voxcpm", "voxcpm2"] = "voxcpm2",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    decode_error = "Could not decode VoxCPM reference audio input"
+def read_reference_source(reference: object) -> str | bytes:
     try:
         source = audio_source(reference)
         decoded = decode_audio_data_uri(source) if isinstance(source, str) else None
     except ValueError as error:
-        raise AudioDecodeError(decode_error) from error
+        raise AudioDecodeError(REFERENCE_DECODE_ERROR) from error
     if decoded is not None:
         source = decoded
     else:
@@ -222,6 +212,64 @@ def encode_reference(
             source = audio_file.read()
     else:
         pass
+    return source
+
+
+def decode_reference_samples(
+    source: str | bytes,
+    *,
+    target_sample_rate: int,
+    variant: Literal["voxcpm", "voxcpm2"],
+) -> np.ndarray:
+    if variant == "voxcpm2":
+        decoder_source = io.BytesIO(source) if isinstance(source, bytes) else source
+        try:
+            with soundfile.SoundFile(decoder_source) as audio:
+                samples, sample_rate = librosa.load(audio, sr=None, mono=True)
+        except librosa.util.exceptions.ParameterError as error:
+            raise AudioDecodeError(REFERENCE_DECODE_ERROR) from error
+        except soundfile.LibsndfileError:
+            waveform, sample_rate = load_with_torchaudio(
+                source, source_name="VoxCPM reference"
+            )
+            samples = waveform.float().numpy().mean(axis=0)
+    else:
+        waveform, sample_rate = load_with_torchaudio(
+            source, source_name="VoxCPM reference"
+        )
+        samples = waveform.float().mean(dim=0).numpy()
+    if not samples.size or not np.isfinite(samples).all():
+        raise AudioDecodeError(REFERENCE_DECODE_ERROR)
+    elif sample_rate != target_sample_rate:
+        if variant == "voxcpm":
+            samples = torchaudio.functional.resample(
+                torch.from_numpy(samples), sample_rate, target_sample_rate
+            ).numpy()
+        else:
+            samples = librosa.resample(
+                samples, orig_sr=sample_rate, target_sr=target_sample_rate
+            )
+        if not np.isfinite(samples).all():
+            raise AudioDecodeError(REFERENCE_DECODE_ERROR)
+        else:
+            pass
+    else:
+        pass
+    return samples
+
+
+def encode_reference(
+    reference: object,
+    *,
+    vae: AudioVAE | AudioVAEV2,
+    device: torch.device,
+    patch_size: int,
+    feat_dim: int,
+    reference_cache: ReferenceLatentCache | None = None,
+    padding_mode: Literal["left", "right"] = "left",
+    variant: Literal["voxcpm", "voxcpm2"] = "voxcpm2",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    source = read_reference_source(reference)
     reference_key: ReferenceCacheKey | None = None
     if reference_cache is not None and isinstance(source, bytes):
         digest = hashlib.sha256(source).hexdigest()
@@ -239,40 +287,9 @@ def encode_reference(
             pass
     else:
         pass
-    if variant == "voxcpm2":
-        decoder_source = io.BytesIO(source) if isinstance(source, bytes) else source
-        try:
-            with soundfile.SoundFile(decoder_source) as audio:
-                samples, sample_rate = librosa.load(audio, sr=None, mono=True)
-        except librosa.util.exceptions.ParameterError as error:
-            raise AudioDecodeError(decode_error) from error
-        except soundfile.LibsndfileError:
-            waveform, sample_rate = load_with_torchaudio(
-                source, source_name="VoxCPM reference"
-            )
-            samples = waveform.float().numpy().mean(axis=0)
-    else:
-        waveform, sample_rate = load_with_torchaudio(
-            source, source_name="VoxCPM reference"
-        )
-        samples = waveform.float().mean(dim=0).numpy()
-    if not samples.size or not np.isfinite(samples).all():
-        raise AudioDecodeError(decode_error)
-    elif sample_rate != int(vae.sample_rate):
-        if variant == "voxcpm":
-            samples = torchaudio.functional.resample(
-                torch.from_numpy(samples), sample_rate, int(vae.sample_rate)
-            ).numpy()
-        else:
-            samples = librosa.resample(
-                samples, orig_sr=sample_rate, target_sr=int(vae.sample_rate)
-            )
-        if not np.isfinite(samples).all():
-            raise AudioDecodeError(decode_error)
-        else:
-            pass
-    else:
-        pass
+    samples = decode_reference_samples(
+        source, target_sample_rate=int(vae.sample_rate), variant=variant
+    )
     wav = torch.as_tensor(samples, dtype=torch.float32, device=device).reshape(1, -1)
     align = int(patch_size) * int(vae.encoder_chunk_size)
     left_pad = (-int(wav.shape[-1])) % align
@@ -447,9 +464,11 @@ def make_voxcpm_scheduler_adapters(
         patch_size = int(model.model.patch_size)
         feat_dim = int(model.model.feat_dim)
         device = next(model.parameters()).device
-        reference_latents = None
-        isolated_latents = None
-        if state.reference_audio is not None:
+        reference_latents = state.reference_latents
+        isolated_latents = state.isolated_latents
+        state.reference_latents = None
+        state.isolated_latents = None
+        if state.reference_audio is not None and reference_latents is None:
             if state.reference_mode == "ref_continuation":
                 isolated_latents, _ = encode_reference(
                     state.reference_audio,

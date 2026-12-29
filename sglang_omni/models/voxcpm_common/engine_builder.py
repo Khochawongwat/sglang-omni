@@ -35,6 +35,9 @@ from sglang_omni.models.voxcpm_common.hf_config import (
 )
 from sglang_omni.models.voxcpm_common.model import VoxCPMModelBase
 from sglang_omni.models.voxcpm_common.model_runner import VoxCPMModelRunner
+from sglang_omni.models.voxcpm_common.reference_encode import (
+    set_voxcpm_preprocessing_context,
+)
 from sglang_omni.scheduling.engine_factory import TtsEngineBuilder
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
@@ -312,6 +315,16 @@ class VoxCPMEngineBuilder(TtsEngineBuilder):
         assert self.tokenizer is not None
         assert self.vae is not None
         assert self.runner is not None
+        device = next(model.parameters()).device
+        if self.variant == "voxcpm2" and device.type == "cuda":
+            set_voxcpm_preprocessing_context(
+                vae=self.vae,
+                device=device,
+                patch_size=int(model.model.patch_size),
+                feat_dim=int(model.model.feat_dim),
+            )
+        else:
+            pass
         return make_voxcpm_scheduler_adapters(
             model=model,
             tokenizer=self.tokenizer,
