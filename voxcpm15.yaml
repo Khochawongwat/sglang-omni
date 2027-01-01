@@ -1,0 +1,2 @@
+config_cls: VoxCPMPipelineConfig
+model_path: /root/.cache/huggingface/hub/models--openbmb--VoxCPM1.5/snapshots/cdaae72f8ca2d51971c93f0a02430c4209016f6b
