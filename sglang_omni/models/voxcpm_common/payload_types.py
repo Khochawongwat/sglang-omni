@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import torch
 
@@ -12,6 +12,9 @@ from sglang_omni.scheduling.pipeline_state import DeclarativeStateBase, wire
 
 DEFAULT_V1_PREFIX_PATCHES = 3
 DEFAULT_V2_PREFIX_PATCHES = 4
+
+
+ReferenceMode = Literal["none", "continuation", "isolated", "ref_continuation"]
 
 
 class ReferenceAudio(TypedDict, total=False):
@@ -27,11 +30,13 @@ class VoxCPMState(DeclarativeStateBase):
     target_text: str = wire("", emit="truthy", codec="str")
     reference_text: str | None = None
     reference_audio: ReferenceAudio | None = None
-    reference_mode: str = wire("none", codec="str_or")
+    reference_mode: ReferenceMode = wire("none", codec="str_or")
     generation_kwargs: dict[str, int | float] = wire(default_factory=dict, codec="dict")
     audio_waveform: torch.Tensor | None = wire(None, codec="typed_tensor")
+    reference_latents: torch.Tensor | None = wire(None, codec="tensor_cpu")
+    isolated_latents: torch.Tensor | None = wire(None, codec="tensor_cpu")
     # Filled from the loaded AudioVAE config by the terminal adapter.
     sample_rate: int = wire(0, codec="int_or")
 
 
-__all__ = ["VoxCPMState"]
+__all__ = ["ReferenceAudio", "ReferenceMode", "VoxCPMState"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -35,11 +36,16 @@ from sglang_omni.models.voxcpm_common.hf_config import (
 )
 from sglang_omni.models.voxcpm_common.model import VoxCPMModelBase
 from sglang_omni.models.voxcpm_common.model_runner import VoxCPMModelRunner
-from sglang_omni.scheduling.engine_factory import TtsEngineBuilder
+from sglang_omni.models.voxcpm_common.pipeline import VoxCPMReferenceContext
+from sglang_omni.models.voxcpm_common.reference_encode import VoxCPMReferenceEncoder
+from sglang_omni.scheduling.engine_factory import SchedulerExtras, TtsEngineBuilder
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
+from sglang_omni.scheduling.step_scheduler import ShutdownCallback
 from sglang_omni.utils.json import JsonValue
 from sglang_omni.vendor.sglang.server_args import override_server_args
+
+logger = logging.getLogger(__name__)
 
 
 def config_value(
@@ -88,7 +94,11 @@ class VoxCPMEngineBuilder(TtsEngineBuilder):
     context_length = 32768
 
     def __init__(
-        self, *, variant: str, total_gpu_memory_fraction: float | None = None
+        self,
+        *,
+        variant: str,
+        total_gpu_memory_fraction: float | None = None,
+        reference_context: VoxCPMReferenceContext | None = None,
     ) -> None:
         if variant not in {"voxcpm", "voxcpm2"}:
             raise ValueError(f"unsupported VoxCPM variant: {variant}")
@@ -107,11 +117,16 @@ class VoxCPMEngineBuilder(TtsEngineBuilder):
         self.tokenizer: CJKSplitTokenizer | None = None
         self.vae: AudioVAE | AudioVAEV2 | None = None
         self.runner: VoxCPMModelRunner | None = None
+        self.reference_context = reference_context
+        self.reference_encoder: VoxCPMReferenceEncoder | None = None
+        self.device: torch.device | None = None
+        self.source_checkpoint_directory = ""
         self.decrypted_config_file: str | None = None
         self.has_audio_vae_arena = False
 
     def resolve_checkpoint(self, model_path: str) -> str:
         checkpoint_directory = Path(super().resolve_checkpoint(model_path)).resolve()
+        self.source_checkpoint_directory = str(checkpoint_directory)
         with (checkpoint_directory / "config.json").open(
             encoding="utf-8"
         ) as config_file:
@@ -241,6 +256,7 @@ class VoxCPMEngineBuilder(TtsEngineBuilder):
         del gpu_id, server_args
         model = model_worker.model_runner.model
         model.eval()
+        self.device = torch.device(device)
         self.tokenizer = load_voxcpm_tokenizer(checkpoint_dir)
         vae_config = config_value(self.config, "audio_vae_config")
         self.vae = (
@@ -305,6 +321,67 @@ class VoxCPMEngineBuilder(TtsEngineBuilder):
     ) -> VoxCPMModelRunner:
         self.runner = VoxCPMModelRunner(model_worker, output_proc)
         return self.runner
+
+    def setup_runtime_resources(
+        self, model: VoxCPMModelBase, server_args: ServerArgs
+    ) -> None:
+        if self.variant != "voxcpm2":
+            return
+        else:
+            pass
+        device = next(model.parameters()).device
+        self.device = device
+        if self.reference_context is None:
+            logger.info(
+                "VoxCPM2 will encode references inline without a shared preprocessing context"
+            )
+            return
+        elif device.type != "cuda":
+            logger.info(f"VoxCPM2 will encode references inline on {device}")
+            return
+        else:
+            pass
+        assert self.vae is not None
+        self.reference_encoder = VoxCPMReferenceEncoder(
+            vae=self.vae,
+            device=device,
+            patch_size=int(model.model.patch_size),
+            feat_dim=int(model.model.feat_dim),
+            model_revision=self.source_checkpoint_directory,
+        )
+        self.reference_context.prepare_payload = self.reference_encoder.prepare
+
+    def close_reference_encoder(self) -> None:
+        encoder = self.reference_encoder
+        if encoder is None:
+            return
+        else:
+            self.reference_encoder = None
+        if (
+            self.reference_context is not None
+            and self.reference_context.prepare_payload == encoder.prepare
+        ):
+            self.reference_context.prepare_payload = None
+        else:
+            pass
+        encoder.close()
+
+    def extra_scheduler_callbacks(self) -> dict[str, ShutdownCallback]:
+        if self.reference_encoder is None:
+            return {}
+        else:
+            return {"shutdown_callback": self.close_reference_encoder}
+
+    def extra_scheduler_kwargs(self) -> SchedulerExtras[VoxCPMSGLangRequestData]:
+        assert self.device is not None
+        return {
+            "should_run_top_priority_stream": (
+                self.variant == "voxcpm2" and self.device.type == "cuda"
+            )
+        }
+
+    def cleanup_build_failure(self) -> None:
+        self.close_reference_encoder()
 
     def make_adapters(
         self, model: VoxCPMModelBase

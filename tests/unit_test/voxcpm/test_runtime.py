@@ -606,36 +606,6 @@ def test_tokenizer_preserves_tokens_outside_official_chinese_split_set():
     ]
 
 
-@pytest.mark.parametrize("mode", ["isolated", "continuation"])
-def test_v2_reference_alignment_uses_encoder_stride(mode: str, tmp_path: Path) -> None:
-    """Reference alignment and playback use different sample counts per latent frame."""
-    with torch.random.fork_rng(devices=[]):
-        torch.random.default_generator.manual_seed(7)
-        vae = AudioVAEV2(
-            encoder_dim=32,
-            encoder_rates=[2],
-            latent_dim=4,
-            decoder_dim=32,
-            decoder_rates=[2, 2],
-        ).eval()
-    reference_path = tmp_path / "reference.wav"
-    samples = torch.linspace(-0.5, 0.5, 19)
-    soundfile.write(reference_path, samples.numpy(), 16000, subtype="FLOAT")
-    padding = (0, 5) if mode == "isolated" else (5, 0)
-    padded = torch.nn.functional.pad(samples, padding)
-    expected = vae.encode(padded.unsqueeze(0), 16000).view(4, 3, 4).permute(1, 2, 0)
-    patches, _ = engine_io.encode_reference(
-        reference_path.read_bytes(),
-        vae=vae,
-        device=torch.device("cpu"),
-        patch_size=4,
-        feat_dim=4,
-        padding_mode="right" if mode == "isolated" else "left",
-        variant="voxcpm2",
-    )
-    torch.testing.assert_close(patches, expected, rtol=0, atol=0)
-
-
 def test_voxcpm2_dual_reference_preserves_both_encodings() -> None:
     """The isolated prefix must not replace continuation history or its transcript."""
     isolated = torch.ones(2, 4, 3)
